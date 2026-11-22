@@ -1,28 +1,18 @@
-/*
- * mission_resume.c
- *
- * C version of resume_mission.py.
- *
- *   1. Wait for the plane to arm (flight 1), then disarm (landed at the DLZ)
- *   2. Wait for the pickup (for now: a fixed delay)
- *   3. MISSION_SET_CURRENT -> ARM -> MISSION_START, from RESUME_SEQ
- *      (PX4 rejects the DO_SET_MISSION_CURRENT command as unsupported)
- *
- * Written as a state machine: mission_resume_update() is called over and
- * over; each call does a little work and returns right away.
- * If a step fails, it stops (ST_FAILED) instead of arming the plane.
- */
 #include "mission_resume.h"
 #include "transport.h"
+#include <stdarg.h>
+#include <stdio.h>
 
+#define MAVLINK_COMM_NUM_BUFFERS 1
 #include <common/mavlink.h>   /* MAVLink C library (c_library_v2) */
 
 /* ---- Settings ----------------------------------------------------------- */
-#define MY_SYSID            1     /* same system as the Cube (from Grant)   */
+#define MY_SYSID            1     /* same system as the Cube                 */
 #define MY_COMPID           191   /* companion computer component ID         */
 #define TARGET_SYSID        1     /* the Cube / PX4                          */
 #define TARGET_COMPID       1     /* the autopilot component                 */
 
+#define MIN_FLIGHT1_SEQ     2     /* must reach at least this item in flight 1 */
 #define RESUME_SEQ          3     /* mission item to restart from            */
 #define PICKUP_WAIT_MS      5000  /* TODO: replace with the real SECURED signal */
 
@@ -48,6 +38,7 @@ static uint32_t last_heartbeat_ms;
 
 static int autopilot_armed;        /* armed flag from the Cube's heartbeat */
 static int connected;              /* have we heard from the Cube yet?     */
+static int flight1_progressed;     /* safety latch: did flight 1 actually run? */
 
 static int      cmd_pending;       /* waiting for an ACK?                  */
 static uint16_t pending_cmd;       /* which command we're waiting on       */
@@ -68,11 +59,29 @@ static void set_state(state_t s)
 }
 
 /* ---- Sending ------------------------------------------------------------ */
-static void send_message(mavlink_message_t *msg)
+static void send_message(const mavlink_message_t *msg)
 {
-    uint8_t buf[MAVLINK_MAX_PACKET_LEN];
-    uint16_t len = mavlink_msg_to_send_buffer(buf, msg);
-    transport_send(buf, len);
+    static uint8_t tx_buf[MAVLINK_MAX_PACKET_LEN]; /* static saves stack */
+    uint16_t len = mavlink_msg_to_send_buffer(tx_buf, msg);
+    transport_send(tx_buf, len);
+}
+
+static void log_to_qgc(uint8_t severity, const char *fmt, ...)
+{
+    char text[MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN] = {0}; /* 50 bytes, zero-padded */
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+
+    /* 1. Still print to local USB Serial Monitor when plugged in */
+    transport_log("%s", text);
+
+    /* 2. Pack and send MAVLink STATUSTEXT over TELEM2 -> Cube -> QGC */
+    mavlink_message_t msg;
+    mavlink_msg_statustext_pack(MY_SYSID, MY_COMPID, &msg,
+                                severity, text, 0, 0);
+    send_message(&msg);
 }
 
 static void send_heartbeat(void)
@@ -85,12 +94,12 @@ static void send_heartbeat(void)
     send_message(&msg);
 }
 
-static void send_command(uint16_t cmd, float p1, float p2)
+static void send_command(uint16_t cmd, uint8_t confirmation, float p1, float p2)
 {
     mavlink_message_t msg;
     mavlink_msg_command_long_pack(MY_SYSID, MY_COMPID, &msg,
                                   TARGET_SYSID, TARGET_COMPID,
-                                  cmd, 0,
+                                  cmd, confirmation,
                                   p1, p2, 0, 0, 0, 0, 0);
     send_message(&msg);
     pending_cmd = cmd;
@@ -113,7 +122,7 @@ static int command_step(const char *name, uint16_t cmd, float p1, float p2)
 {
     if (!cmd_pending) {
         retries = 0;
-        send_command(cmd, p1, p2);
+        send_command(cmd, 0, p1, p2);
         cmd_pending = 1;
         return 0;
     }
@@ -121,6 +130,7 @@ static int command_step(const char *name, uint16_t cmd, float p1, float p2)
     if (ack_result >= 0) {
         if (ack_result == MAV_RESULT_IN_PROGRESS) {
             ack_result = -1;
+            cmd_sent_ms = transport_millis(); /* reset timeout while in progress */
             return 0;
         }
         cmd_pending = 0;
@@ -138,8 +148,8 @@ static int command_step(const char *name, uint16_t cmd, float p1, float p2)
             transport_log("%s: no reply", name);
             return -1;
         }
-        transport_log("%s: no reply, retrying", name);
-        send_command(cmd, p1, p2);
+        transport_log("%s: no reply, retrying (%d/%d)", name, retries, MAX_RETRIES);
+        send_command(cmd, (uint8_t)retries, p1, p2);
     }
     return 0;
 }
@@ -147,23 +157,27 @@ static int command_step(const char *name, uint16_t cmd, float p1, float p2)
 /* ---- Receiving ---------------------------------------------------------- */
 static void handle_message(const mavlink_message_t *msg)
 {
+    if (msg->sysid != TARGET_SYSID || msg->compid != TARGET_COMPID) {
+        return; /* ignore messages not from the target autopilot */
+    }
+
     switch (msg->msgid) {
 
-    case MAVLINK_MSG_ID_HEARTBEAT:
-        if (msg->sysid == TARGET_SYSID && msg->compid == TARGET_COMPID) {
-            mavlink_heartbeat_t hb;
-            mavlink_msg_heartbeat_decode(msg, &hb);
-            autopilot_armed = (hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
-            if (!connected) {
-                connected = 1;
-                transport_log("Connected to PX4");
-            }
+    case MAVLINK_MSG_ID_HEARTBEAT: {
+        mavlink_heartbeat_t hb;
+        mavlink_msg_heartbeat_decode(msg, &hb);
+        autopilot_armed = (hb.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
+        if (!connected) {
+            connected = 1;
+            transport_log("Connected to PX4");
         }
         break;
+    }
 
     case MAVLINK_MSG_ID_MISSION_CURRENT:
-        if (msg->sysid == TARGET_SYSID && msg->compid == TARGET_COMPID) {
-            mission_current = mavlink_msg_mission_current_get_seq(msg);
+        mission_current = mavlink_msg_mission_current_get_seq(msg);
+        if (state == ST_WAIT_DISARMED && mission_current >= MIN_FLIGHT1_SEQ) {
+            flight1_progressed = 1;
         }
         break;
 
@@ -184,24 +198,28 @@ static void handle_message(const mavlink_message_t *msg)
 /* ---- Public functions --------------------------------------------------- */
 void mission_resume_init(void)
 {
-    autopilot_armed   = 0;
-    connected         = 0;
-    cmd_pending       = 0;
-    ack_result        = -1;
-    last_heartbeat_ms = 0;
+    autopilot_armed    = 0;
+    connected          = 0;
+    flight1_progressed = 0;
+    cmd_pending        = 0;
+    ack_result         = -1;
+    mission_current    = -1;
+    retries            = 0;
+    last_heartbeat_ms  = 0;
     set_state(ST_WAIT_ARMED);
 }
 
 void mission_resume_update(void)
 {
     /* 1. Feed every received byte into the MAVLink parser */
-    static uint8_t buf[256];
+    static uint8_t rx_buf[256];
+    static mavlink_message_t msg;
+    static mavlink_status_t status;
+
     int n;
-    while ((n = transport_read(buf, sizeof(buf))) > 0) {
+    while ((n = transport_read(rx_buf, sizeof(rx_buf))) > 0) {
         for (int i = 0; i < n; i++) {
-            mavlink_message_t msg;
-            mavlink_status_t status;
-            if (mavlink_parse_char(MAVLINK_COMM_0, buf[i], &msg, &status)) {
+            if (mavlink_parse_char(MAVLINK_COMM_0, rx_buf[i], &msg, &status)) {
                 handle_message(&msg);
             }
         }
@@ -224,6 +242,7 @@ void mission_resume_update(void)
 
     case ST_WAIT_ARMED:
         if (autopilot_armed) {
+            flight1_progressed = (mission_current >= MIN_FLIGHT1_SEQ);
             transport_log("Plane armed, flight 1 running");
             set_state(ST_WAIT_DISARMED);
         }
@@ -231,15 +250,21 @@ void mission_resume_update(void)
 
     case ST_WAIT_DISARMED:
         if (!autopilot_armed) {
-            transport_log("Plane landed and disarmed");
-            transport_log("Waiting %d ms for pickup...", PICKUP_WAIT_MS);
-            set_state(ST_WAIT_PICKUP);
+            if (!flight1_progressed) {
+                transport_log("Disarmed before reaching waypoint %d; resetting to wait for arm", MIN_FLIGHT1_SEQ);
+                set_state(ST_WAIT_ARMED);
+            } else {
+                transport_log("Plane landed and disarmed");
+                transport_log("Waiting %d ms for pickup...", PICKUP_WAIT_MS);
+                set_state(ST_WAIT_PICKUP);
+            }
         }
         break;
 
     case ST_WAIT_PICKUP:
         if (now - state_start_ms >= PICKUP_WAIT_MS) {
-            set_current_sent_ms = now - 1000;   /* send right away */
+            mission_current = -1; /* force fresh confirmation from PX4 */
+            send_set_current(RESUME_SEQ);
             set_state(ST_SET_CURRENT);
         }
         break;
@@ -249,7 +274,7 @@ void mission_resume_update(void)
             transport_log("Set current item: now at item %d", RESUME_SEQ);
             set_state(ST_ARM);
         } else if (now - state_start_ms > 5000) {
-            transport_log("Set current item: PX4 still at item %d", mission_current);
+            transport_log("Set current item: timed out (PX4 at item %d)", mission_current);
             set_state(ST_FAILED);
         } else if (now - set_current_sent_ms >= 500) {
             send_set_current(RESUME_SEQ);   /* resend every 0.5 s until confirmed */
