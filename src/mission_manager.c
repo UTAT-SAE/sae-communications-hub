@@ -33,6 +33,9 @@
  *       forward point.
  *   - ST_DONE and ST_ABORT are one-way: once there, the STM never arms again
  *     until it's power-cycled.
+ *   - If we abort right after arming (e.g. PX4 rejects MISSION_START), the
+ *     drone is still on the ground and armed, so we send DISARM. We never
+ *     disarm in the air.
  *   - Every command waits for a COMMAND_ACK (timeout + retries). If one is
  *     rejected, we stop instead of carrying on.
  *
@@ -128,6 +131,7 @@ static int      flight1_ok;     /* flight 1 confirmed (see top of file)     */
 static int      flight1_advanced; /* PX4 got past the first LAND in flight 1 */
 static uint32_t set_current_sent_ms;
 static int      airborne;       /* seen the drone in the air this flight?   */
+static int      disarm_on_abort; /* we armed it and it's still on the ground */
 
 /* What PX4 is telling us */
 static struct {
@@ -190,6 +194,10 @@ static void set_state(state_t s)
 
 static void abort_mission(const char *reason)
 {
+    /* Aborting between our ARM and takeoff = armed on the ground: disarm it */
+    disarm_on_abort = (state == ST_ARM_1 || state == ST_START_1 ||
+                       state == ST_ARM_2 || state == ST_START_2);
+    cmd_pending = 0;
     say_sev(MAV_SEVERITY_WARNING, "ABORT: %s. Will not arm again.", reason);
     set_state(ST_ABORT);
 }
@@ -661,6 +669,7 @@ void mission_manager_init(void)
     last_heartbeat_ms = 0;
     last_wait_log_ms  = 0;
     last_countdown    = -1;
+    disarm_on_abort   = 0;
 
     boot_ms = transport_millis();
     set_state(ST_WAIT_DELAY);
@@ -835,8 +844,18 @@ void mission_manager_update(void)
         }
         break;
 
-    case ST_DONE:
     case ST_ABORT:
+        /* Only disarms (never arms), and only if still on the ground */
+        if (disarm_on_abort && px4.armed && px4.rel_alt_m < AIRBORNE_ALT_M) {
+            const float p[7] = { 0, 0, 0, 0, 0, 0, 0 };   /* p1 = 0: disarm */
+            r = command_step("Disarm (abort)", MAV_CMD_COMPONENT_ARM_DISARM, p);
+            if (r != 0) {
+                disarm_on_abort = 0;   /* done (or PX4 said no); stop trying */
+            }
+        }
+        break;
+
+    case ST_DONE:
         break;   /* finished; keep sending heartbeats only */
     }
 }
