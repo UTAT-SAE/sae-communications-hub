@@ -57,7 +57,7 @@
 
 #define START_DELAY_MS      30000u  /* wait after plug-in before doing anything */
 #define LEG_DISTANCE_M      10.0    /* how far forward flight 1 goes (m)        */
-#define TAKEOFF_ALT_M       5.0f    /* takeoff height (m), confirmed by Grant   */
+#define TAKEOFF_ALT_M       1.0f    /* takeoff height (m), confirmed by Grant   */
 
 /* 1 = keep the nose pointing "forward" the whole time, so flight 2 really
  *     flies backwards and the drone ends up facing the same way it started.
