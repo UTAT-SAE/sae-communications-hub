@@ -5,6 +5,7 @@
  * anything:
  *
  *   1. Wait START_DELAY_MS so people can back away from the drone
+ *      (countdown in QGC: 30, 25, 20, 15, 10, 5, 4, 3, 2, 1)
  *   2. Wait for PX4: heartbeat, 3D GPS fix, position and heading
  *   3. Build the mission from where the drone is sitting and which way its
  *      nose points, and upload it (MISSION_COUNT -> MISSION_ITEM_INT)
@@ -13,6 +14,9 @@
  *      the drone is landed and payload_step() can send its MAVLink messages
  *   6. Flight 2: arm + start from item 2 -> takeoff, fly back, land at start
  *   7. Done. Never arms again.
+ *
+ * Before EACH arm there's a 5 s "ARMING IN 5..4..3..2..1" warning in QGC,
+ * so nobody is near the props when they start.
  *
  * Why two arms: PX4 disarms by itself a couple of seconds after landing
  * (COM_DISARM_LAND), which ends the mission. So for flight 2 the STM re-arms
@@ -56,8 +60,9 @@
 /* ======================================================================== */
 
 #define START_DELAY_MS      30000u  /* wait after plug-in before doing anything */
+#define ARM_COUNTDOWN_MS    5000u   /* "ARMING IN 5..1" warning before each arm */
 #define LEG_DISTANCE_M      10.0    /* how far forward flight 1 goes (m)        */
-#define TAKEOFF_ALT_M       1.0f    /* takeoff height (m), confirmed by Grant   */
+#define TAKEOFF_ALT_M       1.0f    /* takeoff height (m); 1 m for testing     */
 
 /* 1 = keep the nose pointing "forward" the whole time, so flight 2 really
  *     flies backwards and the drone ends up facing the same way it started.
@@ -97,11 +102,13 @@ typedef enum {
     ST_WAIT_DELAY,      /* start delay (people backing away)         */
     ST_WAIT_READY,      /* waiting for PX4 + GPS fix + position      */
     ST_UPLOAD,          /* uploading the mission                     */
+    ST_COUNTDOWN_1,     /* "ARMING IN 5..1" before flight 1          */
     ST_ARM_1,           /* arming for flight 1                       */
     ST_START_1,         /* MISSION_START from item 0                 */
     ST_FLIGHT_1,        /* flying forward; wait for land + disarm    */
     ST_PAYLOAD,         /* landed: payload_step() sends its messages */
     ST_SET_CURRENT_2,   /* MISSION_SET_CURRENT = 2, wait for confirm */
+    ST_COUNTDOWN_2,     /* "ARMING IN 5..1" before flight 2          */
     ST_ARM_2,           /* arming for flight 2                       */
     ST_START_2,         /* MISSION_START from item 2                 */
     ST_FLIGHT_2,        /* flying back; wait for land + disarm       */
@@ -114,6 +121,7 @@ static uint32_t state_start_ms;
 static uint32_t boot_ms;
 static uint32_t last_heartbeat_ms;
 static uint32_t last_wait_log_ms;
+static int      last_countdown;  /* last number announced (-1 = none)       */
 static int      has_armed;      /* have we sent ARM yet?                    */
 static int      arms_sent;      /* how many times we've started an ARM      */
 static int      flight1_ok;     /* flight 1 confirmed (see top of file)     */
@@ -177,6 +185,7 @@ static void set_state(state_t s)
     state = s;
     state_start_ms = transport_millis();
     airborne = 0;
+    last_countdown = -1;
 }
 
 static void abort_mission(const char *reason)
@@ -409,6 +418,25 @@ static int upload_step(void)
     }
 }
 
+/* ---- Countdowns ---------------------------------------------------------- */
+/*
+ * Announces whole seconds left as WARNING messages in QGC:
+ *   every 5 s (30, 25, ... 10), then every second for the last 5 (5..1).
+ * Returns 1 when the time is up.
+ */
+static int countdown_step(uint32_t elapsed, uint32_t total_ms, const char *what)
+{
+    if (elapsed >= total_ms) {
+        return 1;
+    }
+    int secs = (int)((total_ms - elapsed + 999u) / 1000u);   /* round up */
+    if (secs != last_countdown && (secs % 5 == 0 || secs <= 5)) {
+        say_sev(MAV_SEVERITY_WARNING, "%s %d", what, secs);
+    }
+    last_countdown = secs;
+    return 0;
+}
+
 /* ---- Flight monitoring -------------------------------------------------- */
 /* Returns 1 = landed and disarmed, 0 = still going, -1 = problem (aborted) */
 static int flight_step(uint32_t elapsed)
@@ -632,11 +660,11 @@ void mission_manager_init(void)
     flight1_advanced = 0;
     last_heartbeat_ms = 0;
     last_wait_log_ms  = 0;
+    last_countdown    = -1;
 
     boot_ms = transport_millis();
     set_state(ST_WAIT_DELAY);
-    say("Mission manager started. Arming in %lu s.",
-                  (unsigned long)(START_DELAY_MS / 1000u));
+    say("Mission manager started");
 }
 
 int mission_manager_status(void)
@@ -681,7 +709,7 @@ void mission_manager_update(void)
     switch (state) {
 
     case ST_WAIT_DELAY:
-        if (now - boot_ms >= START_DELAY_MS) {
+        if (countdown_step(now - boot_ms, START_DELAY_MS, "Mission starts in (s):")) {
             say("Start delay over");
             set_state(ST_WAIT_READY);
         }
@@ -702,8 +730,15 @@ void mission_manager_update(void)
 
     case ST_UPLOAD:
         r = upload_step();
-        if (r == 1)      set_state(ST_ARM_1);
+        if (r == 1)      set_state(ST_COUNTDOWN_1);
         else if (r < 0)  abort_mission("mission upload failed");
+        break;
+
+    case ST_COUNTDOWN_1:
+        if (countdown_step(elapsed, ARM_COUNTDOWN_MS, "STAND CLEAR - ARMING IN")) {
+            say_sev(MAV_SEVERITY_WARNING, "ARMING NOW (flight 1)");
+            set_state(ST_ARM_1);
+        }
         break;
 
     case ST_ARM_1: {
@@ -753,11 +788,18 @@ void mission_manager_update(void)
     case ST_SET_CURRENT_2:
         if (px4.seq_current == FLIGHT2_FIRST_ITEM) {
             say("Set current item: now at item %d", FLIGHT2_FIRST_ITEM);
-            set_state(ST_ARM_2);
+            set_state(ST_COUNTDOWN_2);
         } else if (elapsed > 5000u) {
             abort_mission("set current item timed out");
         } else if (now - set_current_sent_ms >= 500u) {
             send_set_current(FLIGHT2_FIRST_ITEM);  /* resend until confirmed */
+        }
+        break;
+
+    case ST_COUNTDOWN_2:
+        if (countdown_step(elapsed, ARM_COUNTDOWN_MS, "STAND CLEAR - ARMING IN")) {
+            say_sev(MAV_SEVERITY_WARNING, "ARMING NOW (flight 2)");
+            set_state(ST_ARM_2);
         }
         break;
 
