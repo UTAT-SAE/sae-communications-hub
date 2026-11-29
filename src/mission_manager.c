@@ -717,13 +717,15 @@ void mission_manager_update(void)
 
     case ST_WAIT_READY:
         if (px4.connected && px4.gps_fix >= GPS_FIX_TYPE_3D_FIX &&
-            px4.have_pos && px4.have_att && !px4.armed) {
+            px4.have_pos && !(px4.lat == 0 && px4.lon == 0) &&  /* 0,0 = no real position */
+            px4.have_att && !px4.armed) {
             build_mission();
             set_state(ST_UPLOAD);
         } else if (now - last_wait_log_ms >= 5000u) {
-            say("Waiting for PX4: link=%d gps_fix=%d pos=%d att=%d armed=%d",
-                          px4.connected, px4.gps_fix, px4.have_pos,
-                          px4.have_att, px4.armed);
+            say("Wait: link=%d fix=%d pos=%d att=%d armed=%d",
+                px4.connected, px4.gps_fix,
+                px4.have_pos && !(px4.lat == 0 && px4.lon == 0),
+                px4.have_att, px4.armed);
             last_wait_log_ms = now;
         }
         break;
